@@ -1,0 +1,257 @@
+name: Build Android In-Process App
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'remotemedia-sdk-base/examples/android-inprocess/**'
+      - 'remotemedia-plugin-sdk/**'
+      - 'remotemedia-sdk-base/**'
+      - '.github/workflows/android-inprocess.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'remotemedia-sdk-base/examples/android-inprocess/**'
+      - 'remotemedia-plugin-sdk/**'
+      - 'remotemedia-sdk-base/**'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'release'
+        type: choice
+        options: [debug, release]
+      arch:
+        description: 'Target architecture'
+        required: true
+        default: 'aarch64-linux-android'
+        type: choice
+        options: [aarch64-linux-android, x86_64-linux-android, both]
+      bundle_models:
+        description: 'Bundle models during build'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  RUST_VERSION: '1.88'
+  JAVA_VERSION: '17'
+  ANDROID_SDK_VERSION: '34'
+  ANDROID_NDK_VERSION: '25.2.9519653'
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    
+    strategy:
+      matrix:
+        arch: [aarch64-linux-android]
+        # Uncomment for multi-arch builds
+        # arch: [aarch64-linux-android, x86_64-linux-android]
+        build_type: [release]
+        # Uncomment for debug builds
+        # build_type: [debug, release]
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: 'gradle'
+      
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.arch }}
+      
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            remotemedia-sdk-base/examples/android-inprocess/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+      
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: ${{ env.ANDROID_SDK_VERSION }}
+          ndk-version: ${{ env.ANDROID_NDK_VERSION }}
+          cmdline-tools-version: latest
+      
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install huggingface_hub requests
+        if: github.event.inputs.bundle_models == 'true' || github.event_name != 'pull_request'
+      
+      - name: Bundle models
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          python3 ../../../../scripts/bundle_models.py \
+            --output-dir app/src/main/assets/models \
+            --manifest app/src/main/assets/models/manifest.json \
+            --models all
+        if: github.event.inputs.bundle_models == 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      
+      - name: Generate model manifest
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          python3 ../../../../scripts/generate_model_manifest.py \
+            --models-dir app/src/main/assets/models \
+            --output app/src/main/assets/models/manifest.json
+      
+      - name: Build Rust library
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          cargo build --target ${{ matrix.arch }} --release
+      
+      - name: Setup Gradle
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          chmod +x gradlew
+      
+      - name: Create local.properties
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+          echo "ndk.dir=${ANDROID_NDK_HOME}" >> local.properties
+      
+      - name: Build APK
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          ./gradlew assemble${{ env.BUILD_TYPE }} --no-daemon
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+      
+      - name: Verify APK
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          APK_PATH="app/build/outputs/apk/${{ env.BUILD_TYPE }}/app-${{ env.BUILD_TYPE }}.apk"
+          if [ -f "$APK_PATH" ]; then
+            echo "APK found at $APK_PATH"
+            ls -lh "$APK_PATH"
+            # Check APK size
+            SIZE=$(stat -c%s "$APK_PATH")
+            SIZE_MB=$((SIZE / 1024 / 1024))
+            echo "APK size: ${SIZE_MB} MB"
+            if [ $SIZE_MB -gt 150 ]; then
+              echo "WARNING: APK exceeds 150MB Play Store limit"
+            fi
+          else
+            echo "ERROR: APK not found at $APK_PATH"
+            exit 1
+          fi
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+      
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotemedia-android-inprocess-${{ matrix.arch }}-${{ matrix.build_type }}
+          path: remotemedia-sdk-base/examples/android-inprocess/app/build/outputs/apk/${{ matrix.build_type }}/app-${{ matrix.build_type }}.apk
+          retention-days: 7
+      
+      - name: Upload model manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-manifest
+          path: remotemedia-sdk-base/examples/android-inprocess/app/src/main/assets/models/manifest.json
+          retention-days: 7
+
+  test-unit:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      
+      - name: Run Rust tests
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          cargo test --lib
+      
+      - name: Run SDK tests
+        run: |
+          cd remotemedia-sdk-base
+          cargo test --workspace --lib
+
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: [rustfmt, clippy]
+      
+      - name: Check formatting
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          cargo fmt --all -- --check
+      
+      - name: Run Clippy
+        run: |
+          cd remotemedia-sdk-base/examples/android-inprocess
+          cargo clippy -- -D warnings
+
+  release:
+    name: Create Release
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: artifacts/**/*.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
